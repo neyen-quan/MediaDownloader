@@ -1,13 +1,16 @@
 import threading
 import time
 from pathlib import Path
+import json
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
 
-from mediadownloader.core import Media, check_cancel
+from mediadownloader import engines
+from mediadownloader.core import Media, Settings, check_cancel
 from mediadownloader.gui import Window
+from mediadownloader.session_dialog import SessionDialog
 
 
 def wait(app, condition):
@@ -147,5 +150,88 @@ def test_late_preview_cannot_repopulate_a_replaced_source(tmp_path, monkeypatch)
         assert not folders[0].exists()
     finally:
         release.set()
+        window.close()
+        wait(app, lambda: not window.isVisible())
+
+
+def test_switch_instagram_session_preserves_legacy_settings_and_separates_media(tmp_path, monkeypatch):
+    profile = tmp_path / "profile" / "MediaDownloader"
+    profile.mkdir(parents=True)
+    downloads = tmp_path / "downloads"
+    primary = profile / "cookies.txt"
+    primary.write_text("# Netscape HTTP Cookie File\n"
+                       ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-primary\n")
+    exported = tmp_path / "browser-export.txt"
+    exported.write_text("# Netscape HTTP Cookie File\n"
+                        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-secondary\n"
+                        ".example.test\tTRUE\t/\tTRUE\t0\tsessionid\tfixture-other-site\n")
+    channel = "https://github.com/example/project/releases/latest/download/latest.json"
+    (profile / "settings.json").write_text(json.dumps({"cookies": str(primary),
+                                                       "destination": str(downloads),
+                                                       "update_channel": channel}))
+    calls = []
+
+    def analyze(url, cookies, cancel, progress):
+        calls.append(("analyze", Path(cookies)))
+        return [Media(1, "foto", "https://cdn.test/image", "jpg", "gallery-dl",
+                      "https://www.instagram.com/stories/example/123/")]
+
+    def fetch(item, folder, cancel, progress, cookies):
+        calls.append(("fetch", Path(cookies)))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / item.filename
+        path.write_bytes(b"fixture-original")
+        return path
+
+    monkeypatch.setattr(engines, "analyze", analyze)
+    monkeypatch.setattr(engines, "fetch", fetch)
+    monkeypatch.setattr("mediadownloader.session_dialog.QFileDialog.getOpenFileName",
+                        lambda *args: (str(exported), ""))
+    app, window = make_window(tmp_path, monkeypatch)
+    try:
+        assert window.session_button.text().endswith("Principal")
+        window.url.setText("https://instagram.com/stories/example/123/?igsh=tracking")
+        window.analyze_button.click()
+        wait(app, lambda: bool(window.previews) and window.preview_task is None)
+        previous_preview = window.previews[1]
+        primary_bytes = primary.read_bytes()
+
+        dialog = SessionDialog(window)
+        _, use_primary, _, _ = dialog.rows["primary"]
+        _, use_secondary, load_secondary, remove_secondary = dialog.rows["secondary"]
+        assert not use_secondary.isEnabled()
+        load_secondary.click()
+        secondary = profile / "cookies-secondary.txt"
+        assert primary.read_bytes() == primary_bytes
+        assert {cookie.domain for cookie in engines.validate_cookies(str(secondary))} == {".instagram.com"}
+        assert Settings.load().active_session == "primary"
+        assert previous_preview.exists()
+
+        use_secondary.click()
+        settings = Settings.load()
+        assert settings.active_session == "secondary"
+        assert settings.destination == str(downloads) and settings.update_channel == channel
+        assert settings.cookies_for("https://www.youtube.com/watch?v=abcdefghijk") == str(primary)
+        assert window.session_button.text().endswith("Secundaria")
+        assert not window.items and not previous_preview.exists()
+        assert window.url.text().endswith("?igsh=tracking")
+        window.analyze_button.click()
+        wait(app, lambda: bool(window.previews) and window.preview_task is None)
+        window.previews[1].unlink()
+        window.download_one.click()
+        wait(app, lambda: window.task is None)
+        assert (downloads / "001_foto.jpg").read_bytes() == b"fixture-original"
+        assert calls == [("analyze", primary), ("fetch", primary), ("analyze", secondary),
+                         ("fetch", secondary), ("fetch", secondary)]
+
+        use_primary.click()
+        assert Settings.load().active_session == "primary"
+        assert secondary.is_file() and not window.items
+        use_secondary.click()
+        remove_secondary.click()
+        assert Settings.load().active_session == "primary"
+        assert not secondary.exists() and primary.read_bytes() == primary_bytes
+        assert (downloads / "001_foto.jpg").is_file()
+    finally:
         window.close()
         wait(app, lambda: not window.isVisible())

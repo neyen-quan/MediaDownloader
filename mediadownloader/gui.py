@@ -19,9 +19,10 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
 from . import __version__
-from .core import Settings, UserError, Cancelled, data_dir, save_selection, public_url, copy_stream
+from .core import Settings, UserError, Cancelled, save_selection, public_url, copy_stream
 from .appearance import STYLE, app_icon, checkbox_image, line_icon, empty_artwork
 from .image_preview import ImagePreview, PortraitFrame
+from .session_dialog import SessionDialog
 from . import windows_shell
 from . import engines
 from .updater import validate_package, locations, UpdateError, prepare_helper
@@ -109,6 +110,7 @@ class Window(QMainWindow):
         self.previews = {}
         self.thumbnails = {}
         self.preview_task = None
+        self.session_dialog = None
         self.preview_generation = 0
         self.preview_failures = set()
         self.pending_close = False
@@ -167,7 +169,8 @@ class Window(QMainWindow):
         brand_column.addWidget(label("Fotos y videos en calidad original", "tagline"))
         header_row.addLayout(brand_column, 1)
         self.session_button = button("Sesión local", self.configure_session, "quiet",
-                                     "Administrar la sesión del navegador guardada en esta PC", "user")
+                                     "Administrar las sesiones del navegador guardadas en esta PC", "user")
+        self.refresh_session_button()
         self.update_button = button("Buscar actualizaciones", self.update_program, "quiet", icon="refresh")
         header_row.addWidget(self.session_button)
         header_row.addWidget(self.update_button)
@@ -272,11 +275,12 @@ class Window(QMainWindow):
         self.image.setMinimumSize(0, 0)
         art_path = Path(self.cache.name) / "preview-empty.png"
         empty_artwork(192).save(str(art_path))
-        self.image.setText(
+        self.empty_preview = (
             f'<div><img src="{art_path.as_uri()}" width="88" height="88" /></div>'
             '<p style="font-size: 17px; font-weight: 600; color: #e6dbf5;">Todo empieza con un enlace</p>'
             '<p style="font-size: 12px; color: #a498b3;">Fotos, videos y carruseles.<br />Explorá antes de descargar.</p>'
         )
+        self.image.setText(self.empty_preview)
         self.video = QVideoWidget()
         self.stack.addWidget(self.image)
         self.stack.addWidget(self.video)
@@ -478,8 +482,13 @@ class Window(QMainWindow):
     def analyze(self):
         if self.task:
             return
-        value, cookies = self.url.text(), self.settings.cookies
-        self.start(lambda cancel, progress: engines.analyze(value, cookies, cancel, progress), self.analyzed)
+        value, settings = self.url.text(), self.settings
+
+        def action(cancel, progress):
+            _, source = public_url(value)
+            return engines.analyze(value, settings.cookies_for(source), cancel, progress)
+
+        self.start(action, self.analyzed)
 
     def receive_link(self, value):
         if self.task or self.pending_close:
@@ -548,6 +557,12 @@ class Window(QMainWindow):
         self.image.setText("")
         self.preview_button.hide()
         if not 0 <= index < len(self.items):
+            self.details.setText("Vista previa")
+            self.image.setText(self.empty_preview)
+            self.portrait.set_ratio(3 / 4)
+            self.zoom_controls.show()
+            self.play_button.hide()
+            self.seek.hide()
             return
         item = self.items[index]
         self.portrait.set_ratio(9 / 16 if item.kind == "video" else 3 / 4)
@@ -589,7 +604,7 @@ class Window(QMainWindow):
     def queue_preview(self):
         # Independent background queue: selecting/checking/saving stays responsive.
         # New selections take priority when the current request completes.
-        if self.task or self.preview_task or self.pending_close or not self.items:
+        if self.task or self.preview_task or self.session_dialog or self.pending_close or not self.items:
             return
         current = self.list.currentRow()
         candidates = []
@@ -605,7 +620,7 @@ class Window(QMainWindow):
         else:
             return
         generation = self.preview_generation
-        cookies = self.settings.cookies
+        cookies = self.settings.cookies_for(item.source)
         folder = Path(self.cache.name) / uuid.uuid4().hex
         def action(cancel, progress):
             if kind == "full":
@@ -651,6 +666,8 @@ class Window(QMainWindow):
         old.deleteLater()
         if self.pending_close:
             self.close()
+        elif self.session_dialog:
+            self.session_dialog.refresh()
         else:
             self.queue_preview()
 
@@ -675,7 +692,7 @@ class Window(QMainWindow):
         else:
             items = [item for i, item in enumerate(self.items)
                      if self.list.item(i).checkState() == Qt.CheckState.Checked]
-        cookies = self.settings.cookies
+        settings = self.settings
         def fetch(item, folder, cancel, progress):
             cached = self.previews.get(item.index)
             if cached and cached.exists():
@@ -686,46 +703,37 @@ class Window(QMainWindow):
                                 lambda percent: progress(percent, "Guardando la previsualización original…"))
                 shutil.copystat(cached, path)
                 return path
-            return engines.fetch(item, folder, cancel, progress, cookies)
+            return engines.fetch(item, folder, cancel, progress, settings.cookies_for(item.source))
         folder = self.folder.text()
         self.start(lambda cancel, progress: save_selection(items, folder, mode == "zip", fetch, cancel, progress),
                    lambda files: self.report(100, f"Guardado en {folder}. {len(files)} archivo(s)."))
 
     def configure_session(self):
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("Sesión local opcional")
-        dialog.setText("Instagram, TikTok y YouTube pueden exigir sesión incluso para contenido público.\n\n"
-                       "Podés importar un cookies.txt de tu navegador en formato Netscape. Se guarda solo en esta PC, "
-                       "en tu perfil de usuario, y se envía únicamente a sus dominios correspondientes. "
-                       "El archivo permite usar tu sesión: no lo compartas ni lo incluyas en ZIPs.\n\n"
-                       "No evita bloqueos por IP, CAPTCHA, permisos ni vencimiento. No se solicitan contraseñas.")
-        load = dialog.addButton("Importar cookies.txt…", QMessageBox.ButtonRole.AcceptRole)
-        remove = dialog.addButton("Quitar sesión", QMessageBox.ButtonRole.DestructiveRole)
-        dialog.addButton("Cerrar", QMessageBox.ButtonRole.RejectRole)
+        dialog = self.session_dialog = SessionDialog(self)
+        # The extractors can write cookies back to disk. Let the preview worker
+        # finish before allowing the dialog to replace or remove either file.
+        if self.preview_task:
+            self.preview_task.cancel.set()
         dialog.exec()
-        path = data_dir() / "cookies.txt"
-        if dialog.clickedButton() == load:
-            chosen, _ = QFileDialog.getOpenFileName(self, "Importar sesión local", "", "Cookies (*.txt)")
-            if not chosen:
+        self.session_dialog = None
+        dialog.deleteLater()
+        self.queue_preview()
+
+    def refresh_session_button(self):
+        if self.settings.active_session == "secondary":
+            self.session_button.setText("Sesión local · Secundaria")
+        elif self.settings.cookies:
+            self.session_button.setText("Sesión local · Principal")
+        else:
+            self.session_button.setText("Sesión local")
+
+    def session_changed(self, *, instagram_only):
+        self.refresh_session_button()
+        if self.items:
+            if instagram_only and not self.items[0].source.startswith("https://www.instagram.com/"):
                 return
-            try:
-                engines.validate_cookies(chosen)
-                if Path(chosen).resolve() != path.resolve():
-                    shutil.copyfile(chosen, path)
-                path.chmod(0o600)
-                self.settings.cookies = str(path)
-                self.settings.save()
-                self.status.setText("Sesión local configurada. Volvé a Analizar.")
-            except (OSError, UserError) as e:
-                self.failed(str(e))
-        elif dialog.clickedButton() == remove:
-            try:
-                path.unlink(missing_ok=True)
-                self.settings.cookies = ""
-                self.settings.save()
-                self.status.setText("Sesión local eliminada.")
-            except OSError:
-                self.failed("No se pudo eliminar la sesión local.")
+            self.analyzed([])
+        self.report(0, "Sesión local actualizada. Volvé a analizar el enlace.")
 
     def update_program(self):
         if not getattr(sys, "frozen", False):

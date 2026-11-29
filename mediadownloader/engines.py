@@ -161,12 +161,7 @@ def analyze(value, cookies, cancel, progress):
     jar = validate_cookies(cookies) if cookies else None
     if platform == "instagram":
         if urlsplit(source).path.startswith("/stories/"):
-            if jar is None or not any(
-                cookie.name == "sessionid" and cookie.value
-                # Netscape exports use 0 or a blank expiry for session cookies.
-                and (cookie.expires in (None, 0) or not cookie.is_expired())
-                and cookie.domain.lstrip(".").lower() == "instagram.com" for cookie in jar
-            ):
+            if jar is None or not has_instagram_session(jar):
                 raise UserError("Para descargar historias, importá una sesión vigente de Instagram desde ‘Sesión local’. Usá una cuenta que pueda ver esa historia.")
             progress(0, "Consultando historias disponibles con tu sesión local…")
         args = ["--ignore-config", "--no-input", "--dump-json", "-o", "extractor.instagram.videos=true",
@@ -191,9 +186,18 @@ def validate_cookies(path):
     try:
         jar = http.cookiejar.MozillaCookieJar(path)
         jar.load(ignore_discard=True, ignore_expires=True)
-    except (OSError, http.cookiejar.LoadError):
+    except (OSError, ValueError):
         raise UserError("El archivo de sesión debe ser cookies.txt en formato Netscape. No se necesitan contraseñas.") from None
     return jar
+
+
+def has_instagram_session(jar):
+    return any(
+        cookie.name == "sessionid" and cookie.value
+        # Netscape exports use 0 or a blank expiry for session cookies.
+        and (cookie.expires in (None, 0) or not cookie.is_expired())
+        and cookie.domain.lstrip(".").lower() == "instagram.com" for cookie in jar
+    )
 
 
 def session(cookies=""):

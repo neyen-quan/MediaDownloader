@@ -90,13 +90,24 @@ class Settings:
     destination: str = ""
     cookies: str = ""
     update_channel: str = "https://github.com/neyen-quan/MediaDownloader/releases/latest/download/latest.json"
+    secondary_cookies: str = ""
+    active_session: str = "primary"
+
+    def cookies_for(self, source: str) -> str:
+        if self.active_session == "secondary" and source.startswith("https://www.instagram.com/"):
+            return self.secondary_cookies
+        return self.cookies
 
     @classmethod
     def load(cls, path=None):
         path = path or data_dir() / "settings.json"
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            return cls(**{k: v for k, v in raw.items() if k in {"destination", "cookies", "update_channel"} and isinstance(v, str)})
+            settings = cls(**{key: value for key, value in raw.items()
+                              if key in cls.__dataclass_fields__ and isinstance(value, str)})
+            if settings.active_session != "secondary" or not settings.secondary_cookies:
+                settings.active_session = "primary"
+            return settings
         except (OSError, ValueError, TypeError, AttributeError):
             return cls()
 
