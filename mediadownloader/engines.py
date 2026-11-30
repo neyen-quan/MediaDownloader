@@ -87,7 +87,8 @@ def gallery_items(raw, source):
     highlight = urlsplit(source).path.startswith("/stories/highlights/")
     for message in json.loads(raw):
         if isinstance(message, list) and len(message) == 2 and message[0] == -1:
-            error = (str(message[1].get("error", "")) + " " + str(message[1].get("message", ""))).lower()
+            detail = str(message[1].get("message", "")).strip().lower()
+            error = str(message[1].get("error", "")).lower() + " " + detail
             if "proxy" in error or "tunnel" in error:
                 raise UserError("La red o el proxy bloqueó el acceso a Instagram. Revisá los destinos permitidos o la conexión de esta PC.")
             if any(term in error for term in ("login", "401", "403", "challenge", "sign in", "authentication", "authorization", "cookies")):
@@ -95,6 +96,10 @@ def gallery_items(raw, source):
             if "429" in error or "rate limit" in error:
                 raise UserError("Instagram limitó temporalmente las consultas. Esperá antes de volver a analizar.")
             if story and any(term in error for term in ("notfound", "not found", "404")):
+                if detail in {"user", "profile"} or any(
+                    term in detail for term in ("requested user ", "requested profile ", "user not found", "profile not found")
+                ):
+                    raise UserError("El motor de Instagram no pudo consultar el perfil de esta historia. Si el enlace abre con la misma cuenta en el navegador, probá actualizar el programa.")
                 if highlight:
                     raise UserError("La historia destacada ya no está disponible o tu cuenta no puede verla. Comprobá el enlace en Instagram con la misma cuenta.")
                 raise UserError("La historia ya no está disponible o tu cuenta no puede verla. Comprobá el enlace en Instagram con la misma cuenta.")

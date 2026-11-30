@@ -135,6 +135,13 @@ def test_expired_or_missing_exact_story_is_not_replaced_with_other_active_storie
         engines.gallery_items(raw, STORIES + "999/")
 
 
+@pytest.mark.parametrize("message", ["user", "Requested user could not be found"])
+def test_story_profile_lookup_failure_is_reported_separately(message):
+    raw = json.dumps([[-1, {"error": "NotFoundError", "message": message}]])
+    with pytest.raises(UserError, match="no pudo consultar el perfil"):
+        engines.gallery_items(raw, STORIES + "22/")
+
+
 @pytest.mark.parametrize("source", [STORIES, HIGHLIGHTS])
 def test_empty_story_result_has_actionable_message(source):
     with pytest.raises(UserError, match="No hay historias disponibles"):
